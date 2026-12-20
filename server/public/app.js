@@ -22,7 +22,13 @@
     lastPlaybackError: "",
     lastLocalPlaybackActionAt: 0,
     lastTimeupdateLogAt: 0,
-    lastRangeCheckUrl: ""
+    lastRangeCheckUrl: "",
+    clientId: (typeof crypto !== "undefined" && crypto.randomUUID) ? crypto.randomUUID() : Date.now() + "-" + Math.random().toString(36).slice(2),
+    commandRoom: "",
+    handledCommandId: "",
+    remoteCommandInFlight: false,
+    pendingAck: null,
+    fetchingRoom: false
   };
 
   const els = {
@@ -177,25 +183,35 @@
     } catch (e) { setStatus(`加入失败：${e.message}`); }
   }
   function enterRoom(id, room) {
-    state.roomId = roomCode(id);
+    const nextRoom = roomCode(id);
+    if (state.commandRoom !== nextRoom) {
+      state.commandRoom = nextRoom;
+      state.handledCommandId = "";
+      state.pendingAck = null;
+    }
+    state.roomId = nextRoom;
     state.room = room || state.room;
     els.joinRoomInput.value = state.roomId;
     saveSettings();
     renderRoom(room);
     if (state.polling) clearInterval(state.polling);
-    state.polling = setInterval(fetchRoom, 2500);
+    state.polling = setInterval(fetchRoom, 650);
     if (state.contextTimer) clearInterval(state.contextTimer);
     state.contextTimer = setInterval(syncContextIfNeeded, 1200);
     fetchRoom();
   }
   async function fetchRoom() {
-    if (!state.roomId) return;
+    if (!state.roomId || state.fetchingRoom) return;
+    state.fetchingRoom = true;
+    const roomId = state.roomId;
     try {
-      const data = await request(`/api/rooms/${state.roomId}`, { method: "GET" });
+      const data = await request(`/api/rooms/${roomId}`, { method: "GET", cache:"no-store" });
+      if (state.roomId !== roomId) return;
       state.room = data.room;
       renderRoom(data.room);
-      applyRemotePlayback(data.room);
+      await applyRemotePlayback(data.room);
     } catch (e) { els.playerState.textContent = `轮询失败：${e.message}`; }
+    finally { state.fetchingRoom = false; }
   }
 
   function renderRoom(room) {
@@ -311,7 +327,7 @@
   }
 
   async function syncPlayback(force = false) {
-    if (!state.roomId || !els.video.src) return;
+    if (!state.roomId || !els.video.src || state.remoteCommandInFlight) return;
     const now = Date.now();
     if (!force && now - state.lastPlaybackSyncAt < 1500) return;
     state.lastPlaybackSyncAt = now;
@@ -324,32 +340,75 @@
           duration: Number.isFinite(els.video.duration) ? els.video.duration : 0,
           paused: els.video.paused,
           title: currentVideoTitle(), fileName: els.videoFile.files[0]?.name || "",
-          actor: state.name, assistantName: state.assistantName,
+          actor: state.name, assistantName: state.assistantName, clientId:state.clientId, commandId:state.handledCommandId,
           playbackDebug: playbackDebugPayload()
         })
       });
     } catch (e) { els.playerState.textContent = `同步失败：${e.message}`; }
   }
-  function applyRemotePlayback(room) {
-    if (!room || !els.video.src || state.applyingRemote) return;
-    if (room.lastActor === state.name) return;
-    const sinceLocal = Date.now() - state.lastLocalPlaybackActionAt;
-    const remoteTime = Number(room.currentTime || 0);
-    const localTime = els.video.currentTime || 0;
-    const diff = Math.abs(localTime - remoteTime);
-    // 用户刚刚手动播放/暂停/拖动时，先别被旧房间状态立刻回拉。
-    if (sinceLocal < 2600 && diff < 8) return;
-    if (diff > 4) {
-      state.applyingRemote = true;
-      logPlaybackEvent("remote-seek", { message: `remote=${timeLabel(remoteTime)} local=${timeLabel(localTime)}` });
-      els.video.currentTime = remoteTime;
-      setTimeout(() => state.applyingRemote = false, 650);
+  async function postPlaybackAck(roomId, ack) {
+    try {
+      await request(`/api/rooms/${roomId}/playback-ack`, {method:"POST",body:JSON.stringify(ack)});
+      if (state.pendingAck === ack) state.pendingAck = null;
+    } catch (e) {
+      els.playerState.textContent = `等待命令确认：${e.message}`;
     }
-    if (typeof room.paused === "boolean" && room.paused !== els.video.paused && sinceLocal >= 2600) {
-      state.applyingRemote = true;
-      logPlaybackEvent(room.paused ? "remote-pause" : "remote-play");
-      if (room.paused) els.video.pause(); else els.video.play().catch(() => {});
-      setTimeout(() => state.applyingRemote = false, 650);
+  }
+  async function waitForSeek(target) {
+    const v = els.video;
+    if (Math.abs(v.currentTime - target) < 0.05 && !v.seeking) return;
+    await new Promise((resolve, reject) => {
+      let timer;
+      const cleanup = () => { clearTimeout(timer); v.removeEventListener("seeked", done); v.removeEventListener("error", fail); };
+      const done = () => { cleanup(); resolve(); };
+      const fail = () => { cleanup(); reject(new Error("Video seek failed")); };
+      v.addEventListener("seeked", done);
+      v.addEventListener("error", fail);
+      timer = setTimeout(() => { cleanup(); reject(new Error("Video seek timeout")); }, 5000);
+      try { v.currentTime = target; } catch (e) { cleanup(); reject(e); }
+    });
+  }
+  async function applyRemotePlayback(room) {
+    if (!room || !els.video.src || state.remoteCommandInFlight) return;
+    const cmd = room.context && room.context.playbackCommand;
+    if (!cmd || !cmd.id) return;
+    const priorAck = room.context.playbackCommandAck;
+    if (priorAck && priorAck.commandId === cmd.id && priorAck.ok) {
+      state.handledCommandId = cmd.id; state.pendingAck = null; return;
+    }
+    if (state.pendingAck && state.pendingAck.commandId === cmd.id) {
+      await postPlaybackAck(room.id, state.pendingAck); return;
+    }
+    if (cmd.id === state.handledCommandId || Date.now() - Date.parse(cmd.createdAt) > 30000 || els.video.readyState < 1) return;
+    state.remoteCommandInFlight = true;
+    state.applyingRemote = true;
+    const v = els.video, roomId = room.id;
+    let error = "";
+    try {
+      if (cmd.action === "seek") {
+        const duration = Number.isFinite(v.duration) ? v.duration : Number(cmd.currentTime);
+        const target = Math.max(0, Math.min(duration, Number(cmd.currentTime)));
+        logPlaybackEvent("remote-seek", {message:`command=${cmd.id} target=${target}`});
+        await waitForSeek(target);
+        if (Math.abs(v.currentTime - target) > 0.45) throw new Error("Seek target mismatch");
+      }
+      if (cmd.paused) {
+        if (!v.paused) { logPlaybackEvent("remote-pause", {message:cmd.id}); v.pause(); }
+      } else if (v.paused) {
+        logPlaybackEvent("remote-play", {message:cmd.id});
+        await v.play();
+      }
+      if (v.paused !== cmd.paused) throw new Error("Playback state mismatch");
+    } catch (e) { error = String(e.message || e); logPlaybackEvent("remote-command-error", {message:error}); }
+    finally {
+      const ack = {commandId:cmd.id, clientId:state.clientId, actor:state.name, ok:!error,
+        currentTime:v.currentTime, paused:v.paused, error, playbackDebug:playbackDebugPayload()};
+      if (state.roomId === roomId) {
+        state.handledCommandId = cmd.id; state.pendingAck = ack;
+        await postPlaybackAck(roomId, ack);
+      }
+      state.applyingRemote = false;
+      state.remoteCommandInFlight = false;
     }
   }
 
@@ -478,7 +537,7 @@
   async function syncContextIfNeeded() {
     const text = currentSubtitle();
     els.subtitleOverlay.textContent = text;
-    if (!state.roomId) return;
+    if (!state.roomId || state.remoteCommandInFlight) return;
     const now = Date.now();
     if (now - state.lastContextAt < 2500 && text === state.lastSubtitleText) return;
     state.lastContextAt = now;
@@ -491,7 +550,7 @@
           duration: Number.isFinite(els.video.duration) ? els.video.duration : 0,
           paused: els.video.paused,
           title: currentVideoTitle(), fileName: els.videoFile.files[0]?.name || "",
-          currentSubtitle: text, recentSubtitles: recentSubtitles(), actor: state.name, assistantName: state.assistantName,
+          currentSubtitle: text, recentSubtitles: recentSubtitles(), actor: state.name, assistantName: state.assistantName, clientId:state.clientId, commandId:state.handledCommandId,
           playbackDebug: playbackDebugPayload()
         })
       });
@@ -561,9 +620,9 @@
     els.video.addEventListener("stalled", () => logPlaybackEvent("stalled"));
     els.video.addEventListener("progress", () => logPlaybackEvent("progress"));
     els.video.addEventListener("error", () => { state.lastPlaybackError = mediaErrorText(); logPlaybackEvent("error", { message: state.lastPlaybackError }); syncPlayback(true); });
-    els.video.addEventListener("play", () => { state.lastLocalPlaybackActionAt = Date.now(); logPlaybackEvent("play"); if (!state.applyingRemote) syncPlayback(true); });
-    els.video.addEventListener("pause", () => { state.lastLocalPlaybackActionAt = Date.now(); logPlaybackEvent("pause"); if (!state.applyingRemote) syncPlayback(true); });
-    els.video.addEventListener("seeked", () => { state.lastLocalPlaybackActionAt = Date.now(); logPlaybackEvent("seeked"); if (!state.applyingRemote) syncPlayback(true); });
+    els.video.addEventListener("play", () => { if (!state.applyingRemote) state.lastLocalPlaybackActionAt = Date.now(); logPlaybackEvent("play"); if (!state.applyingRemote) syncPlayback(true); });
+    els.video.addEventListener("pause", () => { if (!state.applyingRemote) state.lastLocalPlaybackActionAt = Date.now(); logPlaybackEvent("pause"); if (!state.applyingRemote) syncPlayback(true); });
+    els.video.addEventListener("seeked", () => { if (!state.applyingRemote) state.lastLocalPlaybackActionAt = Date.now(); logPlaybackEvent("seeked"); if (!state.applyingRemote) syncPlayback(true); });
     els.video.addEventListener("timeupdate", () => { if (Date.now() - state.lastTimeupdateLogAt > 5000) { state.lastTimeupdateLogAt = Date.now(); logPlaybackEvent("timeupdate"); } syncContextIfNeeded(); syncPlayback(false); });
     $("clearHallBtn").addEventListener("click", () => { state.hall = []; localStorage.removeItem("cineisle.hall"); renderHall(); });
     $("installTipBtn").addEventListener("click", () => els.installDialog.showModal());
