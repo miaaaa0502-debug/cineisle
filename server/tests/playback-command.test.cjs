@@ -5,9 +5,13 @@ const path = require('node:path');
 const routes = new Map();
 const express = () => ({use(){}, get(p,...h){routes.set('GET '+p,h)}, post(p,...h){routes.set('POST '+p,h)}, listen(){}});
 express.json = express.static = () => () => {};
-const server = { require: n => n==='express'?express:n==='cors'?()=>()=>{}:require(n), process:{env:{CINEISLE_DATA_FILE:'/tmp/cineisle-test-no-file.json',CINEISLE_TOKEN:'test-token'},cwd:()=>process.cwd()}, __dirname:path.resolve(__dirname,'..'), console, setTimeout:()=>1, clearTimeout(){}, Buffer };
+const server = { require: n => n==='express'?express:n==='cors'?()=>()=>{}:require(n), process:{env:{CINEISLE_DATA_FILE:'/tmp/cineisle-test-no-file.json',CINEISLE_TOKEN:'test-token',CINEISLE_ROOM_RECOVERY_JSON:JSON.stringify({id:'REC123',title:'Recovered test room',messages:[{text:'preserved'}],context:{playbackCommand:{id:'expired'}}})},cwd:()=>process.cwd()}, __dirname:path.resolve(__dirname,'..'), console, setTimeout:()=>1, clearTimeout(){}, Buffer };
 vm.createContext(server);
 vm.runInContext(fs.readFileSync(path.join(__dirname,'../server.js'),'utf8')+'\n globalThis.test = {ensure, setPlaybackCommand, pub};',server);
+const recovered=server.test.ensure('REC123');
+assert.equal(recovered.title,'Recovered test room');
+assert.equal(recovered.messages[0].text,'preserved');
+assert.equal(recovered.context.playbackCommand,null);
 const r=server.test.ensure('TESTROOM');
 r.duration=16.02;
 function http(method, route, body={}, token='test-token') {
@@ -60,5 +64,5 @@ async function execute(action,fields={}) {
  const invalid=http('POST','/playback-ack',{commandId:wrong.id,clientId:'test-client',currentTime:0,paused:true,ok:true});
  assert.equal(invalid.result.ack.ok,false);
  assert.ok(server.test.pub(r).members.some(m=>m.id==='test-client'));
- console.log('PASS: seek/play/pause matching ACK, stale context guard, dedup, ACK retry, stale ID, token guard, invalid position, membership');
+ console.log('PASS: seek/play/pause matching ACK, stale context guard, dedup, ACK retry, stale ID, token guard, invalid position, membership, isolated room recovery');
 })().catch(e=>{console.error(e);process.exitCode=1});
