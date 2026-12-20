@@ -88,6 +88,26 @@ function ensure(id) {
   return rooms.get(id);
 }
 loadRooms();
+// Optional private, one-room recovery seed for a planned migration on an ephemeral host.
+// Never overwrite a room already present on disk. Never log the snapshot.
+if (process.env.CINEISLE_ROOM_RECOVERY_JSON) {
+  try {
+    const seed = JSON.parse(process.env.CINEISLE_ROOM_RECOVERY_JSON);
+    if (seed && /^[A-Z0-9]{6}$/.test(seed.id) && !rooms.has(seed.id)) {
+      const restored = ensure(seed.id);
+      for (const key of ["createdAt","updatedAt","title","fileName","duration","currentTime","paused","lastActor","assistantName","messages","notes","card","theme","partner","mood","inviteNote"]) {
+        if (Object.prototype.hasOwnProperty.call(seed,key)) restored[key] = seed[key];
+      }
+      if (seed.context && typeof seed.context === "object") {
+        restored.context = {...restored.context,...seed.context,playbackCommand:null,playbackCommandAck:null};
+      }
+      restored.members = [];
+      scheduleSave();
+    }
+  } catch (e) {
+    console.warn("[CineIsle] Invalid recovery snapshot");
+  }
+}
 function publicBaseUrl(req) {
   const envUrl = process.env.CINEISLE_PUBLIC_URL || process.env.PUBLIC_BASE_URL || process.env.RENDER_EXTERNAL_URL || "";
   if (envUrl) return String(envUrl).replace(/\/+$/, "");
