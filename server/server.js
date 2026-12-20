@@ -6,7 +6,7 @@ const path = require("path");
 const app = express();
 const PORT = process.env.PORT || 8787;
 const TOKEN = process.env.CINEISLE_TOKEN || process.env.LINJIAN_CINEMA_TOKEN || "";
-const APP_VERSION = "0.4.7-mcp-playback-command-fix";
+const APP_VERSION = "0.4.8-command-ack-candidate";
 
 app.use(cors());
 app.use(express.json({ limit: "6mb" }));
@@ -196,8 +196,22 @@ function compactContext(ctx, includeFrameData, req, roomId) {
     latestFrame
   };
 }
+const COMMAND_TTL_MS = 30000;
+function currentCommand(r) { return r.context && r.context.playbackCommand; }
+function commandFresh(cmd) { return cmd && Date.now() - Date.parse(cmd.createdAt) < COMMAND_TTL_MS; }
+function acceptPlaybackObservation(r, body) {
+  const cmd = currentCommand(r);
+  return !commandFresh(cmd) || body.commandId === cmd.id;
+}
+function notePresence(r, body) {
+  if (!body.clientId) return;
+  const id = String(body.clientId).slice(0, 100);
+  const members = (r.members || []).filter(m => m.id !== id && Date.now() - Date.parse(m.lastSeenAt) < 15000);
+  members.push({ id, name: String(body.actor || "观影人").slice(0, 80), lastSeenAt: now() });
+  r.members = members.slice(-20);
+}
 function pub(r, req){
-  return {...r, messages:r.messages.slice(-80), notes:r.notes.slice(-80), context: compactContext(r.context, false, req, r.id)};
+  return {...r, members:(r.members || []).filter(m => Date.now() - Date.parse(m.lastSeenAt) < 15000), messages:r.messages.slice(-80), notes:r.notes.slice(-80), context: compactContext(r.context, false, req, r.id)};
 }
 function getTokenFromReq(req) {
   return (req.headers.authorization || "").replace(/^Bearer\s+/i,"")
@@ -250,21 +264,46 @@ app.post("/api/rooms/:id/message", auth, (req,res)=>{
 app.post("/api/rooms/:id/playback", auth, (req,res)=>{
   const r = ensure(req.params.id);
   applyAssistantName(r, req.body);
-  if (typeof req.body.currentTime === "number") r.currentTime = Math.max(0, req.body.currentTime);
+  notePresence(r, req.body);
+  const acceptObservation = acceptPlaybackObservation(r, req.body);
+  if (acceptObservation && typeof req.body.currentTime === "number") r.currentTime = Math.max(0, req.body.currentTime);
   if (typeof req.body.duration === "number") r.duration = Math.max(0, req.body.duration);
-  if (typeof req.body.paused === "boolean") r.paused = req.body.paused;
+  if (acceptObservation && typeof req.body.paused === "boolean") r.paused = req.body.paused;
   if (req.body.title) r.title = String(req.body.title).slice(0,100);
   if (req.body.fileName) r.fileName = String(req.body.fileName).slice(0,180);
   if (req.body.partner) r.partner = String(req.body.partner).slice(0,80);
   if (req.body.mood) r.mood = String(req.body.mood).slice(0,80);
   if (req.body.inviteNote) r.inviteNote = String(req.body.inviteNote).slice(0,240);
-  r.lastActor = req.body.actor || req.body.name || "观影人";
+  if (acceptObservation) r.lastActor = req.body.actor || req.body.name || "观影人";
   if (req.body.playbackDebug) {
     r.context = r.context || {};
     r.context.playbackDebug = cleanPlaybackDebug(req.body.playbackDebug);
   }
   r.updatedAt = now(); scheduleSave();
   res.json({ok:true, room:pub(r, req)});
+});
+app.post("/api/rooms/:id/playback-ack", auth, (req,res)=>{
+  const r = rooms.get(String(req.params.id).toUpperCase());
+  if (!r) return res.status(404).json({ok:false,error:"ROOM_NOT_FOUND"});
+  const cmd = currentCommand(r), body = req.body || {};
+  if (!cmd || body.commandId !== cmd.id) return res.status(409).json({ok:false,error:"STALE_COMMAND"});
+  if (!body.clientId || !Number.isFinite(body.currentTime) || typeof body.paused !== "boolean") {
+    return res.status(400).json({ok:false,error:"INVALID_PLAYBACK_OBSERVATION"});
+  }
+  const existing = r.context.playbackCommandAck;
+  if (existing && existing.commandId === cmd.id && existing.ok) return res.json({ok:true,ack:existing,room:pub(r,req)});
+  const target = Math.max(0, Math.min(cmd.currentTime, r.duration || cmd.currentTime));
+  const valid = body.ok === true && body.paused === cmd.paused &&
+    (cmd.action !== "seek" || Math.abs(body.currentTime - target) <= 0.45);
+  const ack = { commandId:cmd.id, action:cmd.action, ok:valid, currentTime:body.currentTime,
+    paused:body.paused, clientId:String(body.clientId).slice(0,100), actor:String(body.actor || "").slice(0,80),
+    observedAt:now(), error:valid ? "" : String(body.error || "PLAYBACK_STATE_MISMATCH").slice(0,300) };
+  notePresence(r, body);
+  r.context.playbackCommandAck = ack;
+  if (body.playbackDebug) r.context.playbackDebug = cleanPlaybackDebug(body.playbackDebug);
+  r.currentTime = ack.currentTime; r.paused = ack.paused; r.lastActor = ack.actor;
+  r.updatedAt = now(); scheduleSave();
+  res.json({ok:true,ack,room:pub(r,req)});
 });
 app.post("/api/rooms/:id/note", auth, (req,res)=>{
   const r = ensure(req.params.id);
@@ -299,9 +338,11 @@ app.post("/api/rooms/:id/context", auth, (req,res)=>{
   const r = ensure(req.params.id);
   applyAssistantName(r, req.body);
   const ctx = r.context || (r.context = {});
-  if (typeof req.body.currentTime === "number") r.currentTime = Math.max(0, req.body.currentTime);
+  notePresence(r, req.body);
+  const acceptObservation = acceptPlaybackObservation(r, req.body);
+  if (acceptObservation && typeof req.body.currentTime === "number") r.currentTime = Math.max(0, req.body.currentTime);
   if (typeof req.body.duration === "number") r.duration = Math.max(0, req.body.duration);
-  if (typeof req.body.paused === "boolean") r.paused = req.body.paused;
+  if (acceptObservation && typeof req.body.paused === "boolean") r.paused = req.body.paused;
   if (req.body.title) r.title = String(req.body.title).slice(0,100);
   if (req.body.fileName) r.fileName = String(req.body.fileName).slice(0,180);
   ctx.recentSubtitles = Array.isArray(req.body.recentSubtitles)
@@ -316,7 +357,7 @@ app.post("/api/rooms/:id/context", auth, (req,res)=>{
   ctx.observedAt = req.body.observedAt || now();
   ctx.subtitleUpdatedAt = now();
   if (req.body.playbackDebug) ctx.playbackDebug = cleanPlaybackDebug(req.body.playbackDebug);
-  r.lastActor = ctx.actor;
+  if (acceptObservation) r.lastActor = ctx.actor;
   r.updatedAt = now(); scheduleSave();
   res.json({ok:true, context: compactContext(ctx, false, req, r.id), room: pub(r, req)});
 });
